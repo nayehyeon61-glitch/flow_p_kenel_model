@@ -600,7 +600,8 @@ def make_core(static: torch.Tensor, inc_std: np.ndarray, mean: np.ndarray, std: 
               trunk: str = "res", unet_dims=(64, 128, 192), mem_enc: int = 0, era: bool = False,
               gsplit: bool = False, gsource: str = "op", gbase: bool = False, noise: bool = False, nz: int = 0,
               hnz: float = 0.0, ent: float = 0.0, entv: bool = False,
-              ent_anti: bool = False, isl: bool = False):
+              ent_anti: bool = False, isl: bool = False, sfno_width: int = 32, sfno_layers: int = 4,
+              sfno_lmax: int = 32, mf_blocks: int = 2, mf_metrics: int = 4):
     """Step 16's DynCore on daily data: ``t6`` is the std of the DAILY increment, one solver step = one day.
 
     ``norm`` "bn" = ClimODE's block as it is; "gn" = stateless_norm (the drift fix). ``substeps`` Heun steps
@@ -620,7 +621,12 @@ def make_core(static: torch.Tensor, inc_std: np.ndarray, mean: np.ndarray, std: 
     ``gfeat`` = the physical terms: the operator's tendency G(x) as 48 input channels (step 18); the caller attaches
     ``core.features`` (operator_features) and fills ``core.gscale``. With ``mem`` the memory integrates G as well.
     ``trunk`` "unet" = the multi-scale trunk (UNetTrunk) with the widths ``unet_dims`` (fine to coarse) and
-    ``blocks[0]`` residual blocks per level, instead of the plain ``hidden`` x ``blocks`` ResNet.
+    ``blocks[0]`` residual blocks per level, instead of the plain ``hidden`` x ``blocks`` ResNet. ``trunk`` "sfno" =
+    the functional core (pgcfm.sfno_core, owner 2026-12-07): f(u) = L u + SFNO(u) on the sphere, ``sfno_width``
+    channels, ``sfno_layers`` spectral blocks, degrees < ``sfno_lmax``; the same weights run on any grid.
+    ``trunk`` "mfno" = the manifold core (pgcfm.manifold_core, owner 2026-12-07): the same operator on the exact
+    geometry of the data's rows, the winds in the Helmholtz frame, and ``mf_blocks`` blocks of the generator on a
+    learned metric (``mf_metrics`` metric tensors per block).
     ``mem_enc`` (with mem) = hidden channels of a two-layer encoder of the memory's inputs (0 = one linear map).
     ``era`` (with mem; the time extension) = the time coordinate of the training period as one more input channel
     of the trunk, -1 at the start of the period and +1 at its end (``core.era`` (B,), set by the training for
@@ -638,10 +644,12 @@ def make_core(static: torch.Tensor, inc_std: np.ndarray, mean: np.ndarray, std: 
         raise ValueError("the memory encoder belongs to the memory core (mem > 0)")
     if era and not mem:
         raise ValueError("the era input is built into the memory core (mem > 0)")
-    if trunk not in ("res", "unet"):
+    if trunk not in ("res", "unet", "sfno", "mfno"):
         raise ValueError(trunk)
     if trunk == "unet":
         hidden = int(unet_dims[0])  # the width the head (and a long-memory term) reads
+    if trunk in ("sfno", "mfno"):
+        hidden = int(sfno_width)
     cfg = DynCoreConfig(hidden=hidden, blocks=tuple(blocks), dt_hours=6.0 / substeps, solver="heun", positive=True,
                         gfeat=gfeat, gsplit=gsplit, gextra=(48 if gsource == "both" else 0) + int(nz), entv=bool(entv))
     if entv and (mem or hist or gbase or trunk != "res"):
@@ -655,6 +663,19 @@ def make_core(static: torch.Tensor, inc_std: np.ndarray, mean: np.ndarray, std: 
     if trunk == "unet":  # the same inputs and head, the multi-scale trunk in place of the plain ResNet
         c_in = core.net.trunk.layer_cnn[0][0].conv1.in_channels
         core.net = UNetNet(c_in, core.net.head.out_channels, unet_dims, int(blocks[0]))
+    if trunk == "sfno":  # the same inputs and head, the functional (operator) trunk in place of the ResNet
+        from .sfno_core import SFNONet
+        c_in = core.net.trunk.layer_cnn[0][0].conv1.in_channels
+        core.net = SFNONet(c_in, core.net.head.out_channels, int(sfno_width), int(sfno_layers), int(sfno_lmax))
+    if trunk == "mfno":  # the same inputs and head on the learned manifold
+        from .manifold_core import ManifoldNet, WindFrame
+        c_in = core.net.trunk.layer_cnn[0][0].conv1.in_channels
+        lv = [str(p) for p in contract.LEVELS_HPA]
+        iu = [DYN.index(contract.CHANNEL_INDEX[f"u{p}"]) for p in lv]
+        iv = [DYN.index(contract.CHANNEL_INDEX[f"v{p}"]) for p in lv]
+        wind = WindFrame(iu, iv, mean[DYN], std[DYN], np.asarray(inc_std)[DYN])
+        core.net = ManifoldNet(c_in, core.net.head.out_channels, lat_deg, wind, int(sfno_width), int(sfno_layers),
+                               int(sfno_lmax), int(mf_blocks), int(mf_metrics))
     if norm == "gn":
         stateless_norm(core.net)
     elif norm != "bn":
