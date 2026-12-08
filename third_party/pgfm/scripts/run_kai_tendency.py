@@ -234,11 +234,28 @@ def constants_of(a, lat):
     raise FileNotFoundError(f"no constants_*deg.nc with the data's {len(lat)} latitudes under {a.era5}/constants")
 
 
-def build_core(a, mean, std, inc, lat, load=True, tag=None, add_opts=None):
+class MeasTable:
+    """A precomputed measurement with the frozen model's rollout() call: the forecast of the island day from the
+    batch's ICs, looked up by the year and IC day the batch drew (``drawn``)."""
+
+    def __init__(self, prefix, years, drawn, days, dev):
+        self.tab = {int(y): np.load(f"{prefix}_{int(y)}.npy", mmap_mode="r") for y in years}
+        self.drawn, self.days, self.dev = drawn, int(days), dev
+
+    def rollout(self, x, doy, steps, tisr=None, prev=None):
+        assert steps == self.days, (steps, self.days)
+        z = np.stack([np.asarray(self.tab[y][d], np.float32) for y, d in zip(self.drawn["ys"], self.drawn["d"])])
+        return torch.from_numpy(z).to(self.dev)[:, None]
+
+
+def build_core(a, mean, std, inc, lat, load=True, tag=None, add_opts=None, transfer=False):
     """The tendency core ``tag`` (default --core-tag): built from the options saved in its checkpoint, frozen.
     ``load=False``: a new core from the command line options (training). ``add_opts`` (with load): options the
     loaded core gets on top of its own (entv, isl: a plain second stage becomes an entropy core); the weights that
-    read the new input channels start at zero and the new heads as a new core's, so the forecast is the same."""
+    read the new input channels start at zero and the new heads as a new core's, so the forecast is the same.
+    ``transfer`` (with load): the core on ANOTHER grid than it was trained on (the zero-shot change of resolution
+    of an operator trunk): buffers that hold the grid (the static fields) stay the new grid's, every other entry of
+    the checkpoint is loaded; a trained parameter that does not fit is an error."""
     from pgcfm.core import static_features
     oro, lsm, lon = constants_of(a, lat)
     contract.register_latitudes(lat)
@@ -282,6 +299,10 @@ def build_core(a, mean, std, inc, lat, load=True, tag=None, add_opts=None):
                     opts["noise"] = True
     if a.core_trunk != "res":  # only when asked for: the options of the cores trained before stay as they were
         opts.update(trunk=a.core_trunk, unet_dims=list(a.core_unet_dims))
+        if a.core_trunk in ("sfno", "mfno"):
+            opts.update(sfno_width=a.core_sfno_width, sfno_layers=a.core_sfno_layers, sfno_lmax=a.core_sfno_lmax)
+        if a.core_trunk == "mfno":
+            opts.update(mf_blocks=a.core_mf_blocks, mf_metrics=a.core_mf_metrics)
     if a.core_mem_enc:
         opts["mem_enc"] = a.core_mem_enc
     if a.core_era:  # only when asked for, as above
@@ -310,7 +331,15 @@ def build_core(a, mean, std, inc, lat, load=True, tag=None, add_opts=None):
         for p in core.parameters():
             p.requires_grad_(False)
     elif load:
-        core.load_state_dict(ck["state"])
+        if transfer:
+            own, par = core.state_dict(), {k for k, _ in core.named_parameters()}
+            skip = sorted(k for k, v in ck["state"].items() if k not in own or own[k].shape != v.shape)
+            if any(k in par for k in skip) or set(own) - set(ck["state"]):
+                raise ValueError(f"transfer: parameters do not fit the new grid: {[k for k in skip if k in par]}")
+            core.load_state_dict({k: v for k, v in ck["state"].items() if k not in skip}, strict=False)
+            core.transfer_skipped = skip
+        else:
+            core.load_state_dict(ck["state"])
         core.eval()
         for p in core.parameters():
             p.requires_grad_(False)
@@ -516,13 +545,18 @@ def train(a, arm):
                 # channel and latitude, the validation year), no island head: K is the same for every state.
                 assert (a.joint_entv or a.kal_fixed) and a.kal_table and m.opts.get("mem"), \
                     "--joint-kalman: --joint-entv or --kal-fixed, --kal-table, a memory first stage"
-                ckk = torch.load(os.path.join(a.out, f"{a.joint_kalman}.pt"), map_location=dev, weights_only=False)
-                kai_m = build(a, a.joint_kalman.split("_")[0], inc, None)
-                miss = kai_m.load_state_dict(ckk["state"], strict=False)
-                assert set(miss.missing_keys) <= {"dyn"} and not miss.unexpected_keys, miss
-                kai_m.eval()
-                for q in kai_m.parameters():
-                    q.requires_grad_(False)
+                if a.kal_meas:
+                    # the measurement precomputed by another model (the GNN version of KAI, tendency-version
+                    # gnn/gnn_d3.py meas): its forecast of the island day from every IC of the year, by IC day
+                    kai_m, ckk = MeasTable(a.kal_meas, sorted(trz), drawn, a.stage1_days, dev), None
+                else:
+                    ckk = torch.load(os.path.join(a.out, f"{a.joint_kalman}.pt"), map_location=dev, weights_only=False)
+                    kai_m = build(a, a.joint_kalman.split("_")[0], inc, None)
+                    miss = kai_m.load_state_dict(ckk["state"], strict=False)
+                    assert set(miss.missing_keys) <= {"dyn"} and not miss.unexpected_keys, miss
+                    kai_m.eval()
+                    for q in kai_m.parameters():
+                        q.requires_grad_(False)
                 tab = np.load(a.kal_table)
                 sd2 = torch.as_tensor(inc[DYN], dtype=torch.float32).view(1, -1, 1, 1) ** 2
                 kal = dict(kai=kai_m, rho=torch.as_tensor(tab["rho"], dtype=torch.float32)[None, :, :, None].clamp(-0.99, 0.99).to(dev),
@@ -776,8 +810,21 @@ def train(a, arm):
                 loss = ((err1 ** 2) * wl).mean()
             if nj:  # every stage's days as in its own training (mean over its days; a memory first stage with its
                 l1, l2 = loss, ((err[:, nj:] ** 2) * wl).mean()  # sequence and orthogonality terms), summed
+                l2_full = l2
+                if a.joint_lk is not None:
+                    # the second stage's days against a large-scale target: the zonal wavenumbers <= k0 of the error
+                    # on their own, the full error with the small weight hp. Days after the island the shorter
+                    # waves of the truth are mostly unpredictable: label noise for the few slow episodes of a
+                    # short record (the diagnosis of 2026-12-08: z500 coherence at day 10 0.42 at k 1-3, 0.29 at 4-8)
+                    k0, hp = int(a.joint_lk[0]), float(a.joint_lk[1])
+                    ek = torch.fft.rfft(err[:, nj:], dim=-1)
+                    ek = torch.cat([ek[..., :k0 + 1], torch.zeros_like(ek[..., k0 + 1:])], -1)
+                    e_lk = torch.fft.irfft(ek, n=err.shape[-1], dim=-1)
+                    l2 = ((e_lk ** 2) * wl).mean() + hp * l2_full
                 loss = l1 + l2
-                sb_log = dict(mse1=round(float(l1.detach()), 4), mse2=round(float(l2.detach()), 4))
+                sb_log = dict(mse1=round(float(l1.detach()), 4), mse2=round(float(l2_full.detach()), 4))
+                if a.joint_lk is not None:
+                    sb_log["mse2_lk"] = round(float(l2.detach()), 4)
                 if kal is not None and getattr(mj, "isl_head", None) is None:
                     sb_log.update(kal["log"])
                 if getattr(mj, "isl_head", None) is not None:
@@ -1717,7 +1764,12 @@ def parser():
     p.add_argument("--core-mem-ch", type=int, default=24, help="channels of the memory state")
     p.add_argument("--core-mem-enc", type=int, default=0,
                    help="hidden channels of a two-layer encoder of the memory's inputs (0 = one linear map)")
-    p.add_argument("--core-trunk", default="res", choices=["res", "unet"],
+    p.add_argument("--core-sfno-width", type=int, default=32, help="--core-trunk sfno: channels")
+    p.add_argument("--core-sfno-layers", type=int, default=4, help="--core-trunk sfno: spectral blocks")
+    p.add_argument("--core-sfno-lmax", type=int, default=32, help="--core-trunk sfno: degrees < lmax")
+    p.add_argument("--core-mf-blocks", type=int, default=2, help="--core-trunk mfno: metric blocks")
+    p.add_argument("--core-mf-metrics", type=int, default=4, help="--core-trunk mfno: metric tensors per block")
+    p.add_argument("--core-trunk", default="res", choices=["res", "unet", "sfno", "mfno"],
                    help="unet: the multi-scale trunk on the grid and its 2x and 4x coarsening (--core-unet-dims), "
                         "--core-blocks[0] residual blocks per level")
     p.add_argument("--core-unet-dims", type=int, nargs="+", default=[64, 128, 192],
@@ -1783,11 +1835,18 @@ def parser():
                         "island forecast of this frozen KAI checkpoint with the gain K = (S - c) / (S + R - 2 c), "
                         "S = the island's entropy; the second stage starts from the corrected state with the "
                         "posterior variance")
+    p.add_argument("--kal-meas", default=None,
+                   help="--joint-kalman: the measurement read from files <this>_<year>.npy (n_days, 67, H, W): another "
+                        "model's forecast of the island day (--stage1-days) from the IC of each day, instead of a KAI "
+                        "checkpoint (the GNN version of KAI)")
     p.add_argument("--kal-fixed", action="store_true",
                    help="--joint-kalman: the gain of --kal-table itself (S of the table), no island head")
     p.add_argument("--kal-table", default=None,
                    help="--joint-kalman: npz of scripts/diag_island_kalman.py with R (66, H) = KAI's error variance at "
                         "the island and rho = the correlation of its error with the first stage's (validation year)")
+    p.add_argument("--joint-lk", type=float, nargs=2, default=None, metavar=("K0", "HP"),
+                   help="--joint: the second stage's loss on the zonal wavenumbers <= K0 of its error, plus HP times "
+                        "the full error (a large-scale target for the days after the island)")
     p.add_argument("--joint-freeze", action="store_true",
                    help="--joint: the first stage is not trained (its days stay the loaded core's); the second stage, "
                         "the island head and the island's correction are trained on its island states")
