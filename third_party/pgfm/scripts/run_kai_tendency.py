@@ -810,8 +810,21 @@ def train(a, arm):
                 loss = ((err1 ** 2) * wl).mean()
             if nj:  # every stage's days as in its own training (mean over its days; a memory first stage with its
                 l1, l2 = loss, ((err[:, nj:] ** 2) * wl).mean()  # sequence and orthogonality terms), summed
+                l2_full = l2
+                if a.joint_lk is not None:
+                    # the second stage's days against a large-scale target: the zonal wavenumbers <= k0 of the error
+                    # on their own, the full error with the small weight hp. Days after the island the shorter
+                    # waves of the truth are mostly unpredictable: label noise for the few slow episodes of a
+                    # short record (the diagnosis of 2026-12-08: z500 coherence at day 10 0.42 at k 1-3, 0.29 at 4-8)
+                    k0, hp = int(a.joint_lk[0]), float(a.joint_lk[1])
+                    ek = torch.fft.rfft(err[:, nj:], dim=-1)
+                    ek = torch.cat([ek[..., :k0 + 1], torch.zeros_like(ek[..., k0 + 1:])], -1)
+                    e_lk = torch.fft.irfft(ek, n=err.shape[-1], dim=-1)
+                    l2 = ((e_lk ** 2) * wl).mean() + hp * l2_full
                 loss = l1 + l2
-                sb_log = dict(mse1=round(float(l1.detach()), 4), mse2=round(float(l2.detach()), 4))
+                sb_log = dict(mse1=round(float(l1.detach()), 4), mse2=round(float(l2_full.detach()), 4))
+                if a.joint_lk is not None:
+                    sb_log["mse2_lk"] = round(float(l2.detach()), 4)
                 if kal is not None and getattr(mj, "isl_head", None) is None:
                     sb_log.update(kal["log"])
                 if getattr(mj, "isl_head", None) is not None:
@@ -1831,6 +1844,9 @@ def parser():
     p.add_argument("--kal-table", default=None,
                    help="--joint-kalman: npz of scripts/diag_island_kalman.py with R (66, H) = KAI's error variance at "
                         "the island and rho = the correlation of its error with the first stage's (validation year)")
+    p.add_argument("--joint-lk", type=float, nargs=2, default=None, metavar=("K0", "HP"),
+                   help="--joint: the second stage's loss on the zonal wavenumbers <= K0 of its error, plus HP times "
+                        "the full error (a large-scale target for the days after the island)")
     p.add_argument("--joint-freeze", action="store_true",
                    help="--joint: the first stage is not trained (its days stay the loaded core's); the second stage, "
                         "the island head and the island's correction are trained on its island states")
