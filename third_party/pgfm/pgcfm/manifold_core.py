@@ -72,8 +72,17 @@ def legendre(lmax: int, theta: np.ndarray):
     return P, dP
 
 
+POLE_EPS = 1e-6  # radians: a pole row is evaluated this far from the pole (its limits, finite in float64)
+
+
 class SphereGeom(nn.Module):
-    """Spherical-harmonic calculus on the rows ``lat_deg`` (any order, no pole rows) x ``nlon`` equal longitudes.
+    """Spherical-harmonic calculus on the rows ``lat_deg`` (any order) x ``nlon`` equal longitudes.
+
+    A row AT a pole (the 1.5 degree grid, 121 rows from -90 to 90) is taken POLE_EPS from it: the Legendre functions
+    and m P_l^m / sin(theta) are evaluated at their (finite) limits there, and the row's area weight sin(theta) is
+    ~1e-6, so the least squares of the analysis do not read it. What such a row holds beyond the harmonics (the wind
+    components of a lat-lon frame are not defined at the pole) passes as the grid residual of WindFrame. Grids without
+    pole rows (5.625 degrees) are unchanged.
 
     Coefficients are (..., L, M) complex, [l, m] with m >= 0 (real fields), f = sum_lm c_lm P_l^m(theta) e^{i m phi}
     + c.c. Vectors are (..., 2, H, W) = (theta, phi) components (theta = colatitude, southward; phi eastward); their
@@ -82,7 +91,7 @@ class SphereGeom(nn.Module):
 
     def __init__(self, lat_deg, nlon: int, lmax: int, ridge: float = 1e-9):
         super().__init__()
-        theta = np.deg2rad(90.0 - np.asarray(lat_deg, np.float64))
+        theta = np.clip(np.deg2rad(90.0 - np.asarray(lat_deg, np.float64)), POLE_EPS, np.pi - POLE_EPS)
         H, L = len(theta), int(lmax)
         if nlon // 2 + 1 < L:
             raise ValueError(f"{nlon} longitudes hold zonal wavenumbers < {nlon // 2 + 1}, lmax {L}")
@@ -291,7 +300,8 @@ class ManifoldTrunk(nn.Module):
             if hasattr(m, "sht_handle"):
                 m.sht_handle = _Handle(self.geom_of)
         self.wind = wind
-        self.blocks = nn.ModuleList(MetricBlock(width, metrics, levels=len(wind.iu)) for _ in range(blocks))
+        self.blocks = nn.ModuleList(MetricBlock(width, metrics, levels=len(wind.iu), lstat=min(8, int(lmax)))
+                                    for _ in range(blocks))  # the position-only part within the degrees < lmax
 
     def geom_of(self, hw) -> SphereGeom:
         """The geometry of an (H, W) grid: the training rows, or the rows of an equal-angle grid without pole rows
